@@ -4,6 +4,59 @@ const prisma = require("../config/prisma");
 const ai = require("../config/gemini");
 
 // ==========================================
+// GEMINI REQUEST WITH RETRY + FALLBACK
+// ==========================================
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const generateGeminiResponse = async (prompt) => {
+  const primaryModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
+  const fallbackModel = "gemini-3.5-flash-lite";
+  const config = {
+    responseMimeType: "application/json",
+    thinkingConfig: { thinkingLevel: "low" },
+  };
+
+  try {
+    return await ai.models.generateContent({
+      model: primaryModel,
+      contents: prompt,
+      config,
+    });
+  } catch (firstError) {
+    const status = firstError.status || firstError.response?.status;
+
+    if (status !== 503) {
+      throw firstError;
+    }
+
+    console.warn(`Gemini ${primaryModel} is busy. Retrying once...`);
+    await wait(1500);
+
+    try {
+      return await ai.models.generateContent({
+        model: primaryModel,
+        contents: prompt,
+        config,
+      });
+    } catch (retryError) {
+      const retryStatus = retryError.status || retryError.response?.status;
+
+      if (retryStatus !== 503 || primaryModel === fallbackModel) {
+        throw retryError;
+      }
+
+      console.warn(`Gemini ${primaryModel} is still busy. Trying ${fallbackModel}...`);
+      return await ai.models.generateContent({
+        model: fallbackModel,
+        contents: prompt,
+        config,
+      });
+    }
+  }
+};
+
+// ==========================================
 // ANALYZE NEWS
 // ==========================================
 
@@ -135,23 +188,7 @@ ${content}
       "Sending article to Gemini 3.6 Flash..."
     );
 
-    const aiResponse =
-      await ai.models.generateContent({
-        model:
-          process.env.GEMINI_MODEL ||
-          "gemini-3.6-flash",
-
-        contents: prompt,
-
-        config: {
-          responseMimeType:
-            "application/json",
-
-          thinkingConfig: {
-            thinkingLevel: "low",
-          },
-        },
-      });
+    const aiResponse = await generateGeminiResponse(prompt);
 
     console.log(
       "Gemini response received"
