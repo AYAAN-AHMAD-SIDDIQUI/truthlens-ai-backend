@@ -394,6 +394,25 @@ ${content}
       });
     }
 
+    // GEMINI LOCATION / ACCESS RESTRICTION
+    // Google may reject requests with FAILED_PRECONDITION when API access
+    // is unavailable for the request's detected location or account.
+    const errorMessage = String(
+      err.message || err.response?.data?.error?.message || ""
+    ).toLowerCase();
+
+    if (
+      (err.status === 400 || err.status === 403) &&
+      (errorMessage.includes("location") ||
+        errorMessage.includes("failed_precondition"))
+    ) {
+      return res.status(503).json({
+        success: false,
+        message:
+          "The AI provider is currently unavailable for this request. Please try again later.",
+      });
+    }
+
     // GEMINI AUTHENTICATION ERROR
     if (
       err.status === 401 ||
