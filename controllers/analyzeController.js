@@ -1,59 +1,55 @@
 const axios = require("axios");
 const cheerio = require("cheerio");
 const prisma = require("../config/prisma");
-const ai = require("../config/gemini");
+
 
 // ==========================================
-// GEMINI REQUEST WITH RETRY + FALLBACK
+// OPENROUTER REQUEST
 // ==========================================
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const generateGeminiResponse = async (prompt) => {
-  const primaryModel = process.env.GEMINI_MODEL || "gemini-3.6-flash";
-  const fallbackModel = "gemini-3.5-flash-lite";
-  const config = {
-    responseMimeType: "application/json",
-    thinkingConfig: { thinkingLevel: "low" },
-  };
-
-  try {
-    return await ai.models.generateContent({
-      model: primaryModel,
-      contents: prompt,
-      config,
-    });
-  } catch (firstError) {
-    const status = firstError.status || firstError.response?.status;
-
-    if (status !== 503) {
-      throw firstError;
-    }
-
-    console.warn(`Gemini ${primaryModel} is busy. Retrying once...`);
-    await wait(1500);
-
-    try {
-      return await ai.models.generateContent({
-        model: primaryModel,
-        contents: prompt,
-        config,
-      });
-    } catch (retryError) {
-      const retryStatus = retryError.status || retryError.response?.status;
-
-      if (retryStatus !== 503 || primaryModel === fallbackModel) {
-        throw retryError;
-      }
-
-      console.warn(`Gemini ${primaryModel} is still busy. Trying ${fallbackModel}...`);
-      return await ai.models.generateContent({
-        model: fallbackModel,
-        contents: prompt,
-        config,
-      });
-    }
+const generateAIResponse = async (prompt) => {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey) {
+    const error = new Error("OPENROUTER_API_KEY is missing in backend environment.");
+    error.status = 500;
+    throw error;
   }
+
+  const model = process.env.OPENROUTER_MODEL || "openai/gpt-4o-mini";
+
+  const response = await axios.post(
+    "https://openrouter.ai/api/v1/chat/completions",
+    {
+      model,
+      messages: [
+        {
+          role: "system",
+          content: "You are a careful news analysis assistant. Return only valid JSON matching the user's requested schema."
+        },
+        { role: "user", content: prompt }
+      ],
+      response_format: { type: "json_object" },
+      temperature: 0.2
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "HTTP-Referer": process.env.CLIENT_URL || "https://truthlens-ai-frontend.onrender.com",
+        "X-Title": "TruthLens AI"
+      },
+      timeout: 60000
+    }
+  );
+
+  const text = response.data?.choices?.[0]?.message?.content;
+  if (!text) {
+    const error = new Error("OpenRouter returned an empty response.");
+    error.status = 502;
+    throw error;
+  }
+
+  return text;
 };
 
 // ==========================================
@@ -142,19 +138,19 @@ const analyzeNews = async (req, res) => {
     }
 
     // 4. CHECK GEMINI API KEY
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.OPENROUTER_API_KEY) {
       console.error(
-        "GEMINI_API_KEY is missing"
+        "OPENROUTER_API_KEY is missing"
       );
 
       return res.status(500).json({
         success: false,
         message:
-          "Gemini API key is missing in backend environment.",
+          "OpenRouter API key is missing in backend environment.",
       });
     }
 
-    // 5. GEMINI PROMPT
+    // 5. AI PROMPT
     const prompt = `
 Analyze this news article and return ONLY valid JSON.
 
@@ -183,19 +179,16 @@ Article:
 ${content}
 `;
 
-    // 6. GEMINI 3.6 FLASH
+    // 6. OPENROUTER
     console.log(
-      "Sending article to Gemini 3.6 Flash..."
+      "Sending article to OpenRouter..."
     );
 
-    const aiResponse = await generateGeminiResponse(prompt);
+    const aiContent = await generateAIResponse(prompt);
 
     console.log(
-      "Gemini response received"
+      "OpenRouter response received"
     );
-
-    const aiContent =
-      aiResponse.text;
 
     console.log(
       "AI RESPONSE:",
@@ -206,7 +199,7 @@ ${content}
       return res.status(500).json({
         success: false,
         message:
-          "Gemini returned an empty response.",
+          "OpenRouter returned an empty response.",
       });
     }
 
@@ -223,14 +216,14 @@ ${content}
       );
 
       console.error(
-        "RAW GEMINI RESPONSE:",
+        "RAW AI RESPONSE:",
         aiContent
       );
 
       return res.status(500).json({
         success: false,
         message:
-          "Gemini returned invalid JSON.",
+          "OpenRouter returned invalid JSON.",
       });
     }
 
@@ -370,7 +363,7 @@ ${content}
 
     console.error(
       "MESSAGE:",
-      err.message
+      err.response?.data || err.message
     );
 
     console.error(
@@ -394,26 +387,7 @@ ${content}
       });
     }
 
-    // GEMINI LOCATION / ACCESS RESTRICTION
-    // Google may reject requests with FAILED_PRECONDITION when API access
-    // is unavailable for the request's detected location or account.
-    const errorMessage = String(
-      err.message || err.response?.data?.error?.message || ""
-    ).toLowerCase();
-
-    if (
-      (err.status === 400 || err.status === 403) &&
-      (errorMessage.includes("location") ||
-        errorMessage.includes("failed_precondition"))
-    ) {
-      return res.status(503).json({
-        success: false,
-        message:
-          "The AI provider is currently unavailable for this request. Please try again later.",
-      });
-    }
-
-    // GEMINI AUTHENTICATION ERROR
+    // OPENROUTER AUTHENTICATION ERROR
     if (
       err.status === 401 ||
       err.status === 403 ||
@@ -424,25 +398,25 @@ ${content}
       return res.status(500).json({
         success: false,
         message:
-          "Gemini authentication failed. Please check the Gemini API key.",
+          "OpenRouter authentication failed. Please check OPENROUTER_API_KEY.",
       });
     }
 
-    // GEMINI RATE LIMIT
+    // OPENROUTER RATE LIMIT
     if (err.status === 429) {
       return res.status(429).json({
         success: false,
         message:
-          "Gemini rate limit reached. Please try again later.",
+          "OpenRouter rate limit reached. Please try again later.",
       });
     }
 
-    // GEMINI SERVICE UNAVAILABLE
+    // AI PROVIDER SERVICE UNAVAILABLE
     if (err.status === 503) {
       return res.status(503).json({
         success: false,
         message:
-          "Gemini is currently experiencing high demand. Please try again in a few moments.",
+          "The AI provider is temporarily unavailable. Please try again in a few moments.",
       });
     }
 
